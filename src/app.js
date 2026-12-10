@@ -10,7 +10,7 @@
   var SERVER_ERR = 'I could not reach the server. Check your connection and try again.';
   var TITLES = { finance: 'Finance Manager', chat: 'General Chatbot' };
   var HERO = { finance: 'What did you spend today?', chat: 'What can I help with?' };
-  var HOLD = { finance: 'deduct 200 rs from nayapay for fries', chat: 'Ask me anything...' };
+  var HOLD = { finance: 'Type / for commands, or: 120 bus fare', chat: 'Ask me anything...' };
 
   /* Attachments */
   var IMG_MAX = 1600;                       // longest side in pixels after shrinking
@@ -413,13 +413,13 @@
         var fill = h('div', 'budget-fill' + (r.status === 'over' ? ' over' : (r.status === 'warning' ? ' warning' : '')));
         fill.style.width = Math.max(0, Math.min(100, Number(r.progress) || 0)) + '%';
         track.appendChild(fill); row.appendChild(track);
-        row.appendChild(actionButton('Edit budget', '', function () { promptSetBudget(r.label); }));
+        row.appendChild(actionButton('Edit budget', '', function () { if (window.ECFlows) window.ECFlows.open('setbudget', r.label); }));
         list.appendChild(row);
       });
       card.appendChild(list);
     } else if (c.emptyText) card.appendChild(h('div', 'report-empty', c.emptyText));
     var actions = h('div', 'budget-actions');
-    actions.appendChild(actionButton('Set category budget', '', promptSetBudget));
+    actions.appendChild(actionButton('Set category budget', '', function () { if (window.ECFlows) window.ECFlows.open('setbudget'); }));
     card.appendChild(actions);
     if (c.note) card.appendChild(h('div', 'report-note', c.note));
     return place(card, item);
@@ -516,13 +516,9 @@
     var section = h('section'); section.id = 'financeToolsSection';
     section.appendChild(h('p', 'side-label', 'Finance tools'));
     var col = h('div', 'finance-tools');
-    var budget = h('button', 'glass-btn', 'Budget status'); budget.type = 'button';
-    var set = h('button', 'glass-btn', 'Set category budget'); set.type = 'button';
     var report = h('button', 'glass-btn', 'Export monthly report'); report.type = 'button';
-    budget.addEventListener('click', function () { setSide(false); showBudget(); });
-    set.addEventListener('click', function () { setSide(false); promptSetBudget(); });
     report.addEventListener('click', function () { setSide(false); downloadReport(); });
-    col.appendChild(budget); col.appendChild(set); col.appendChild(report); section.appendChild(col);
+    col.appendChild(report); section.appendChild(col);
     var connection = el.dot && el.dot.closest('section');
     if (connection && connection.parentNode === el.sidebar) el.sidebar.insertBefore(section, connection);
     else el.sidebar.appendChild(section);
@@ -1223,6 +1219,10 @@
     var files = pendingFiles.slice();
     if (!text && !files.length) return;
     if (!status.ready) { routeSetup(); return; }
+    if (window.ECFlows && window.ECFlows.intercept(text)) {
+      el.input.value = ''; pendingFiles = []; renderChips(); composerMsg(''); autoGrow(); el.input.focus();
+      return;
+    }
     if (text.length > LIMITS[mode]) { addBot('That message is too long. Please shorten it.', 'error'); return; }
     if (mode === 'finance' && text.split(/\r?\n/).length > MAX_LINES) { addBot('Please keep it to ' + MAX_LINES + ' lines or fewer.', 'error'); return; }
     if (enqueue(text, files)) {
@@ -1351,6 +1351,18 @@
       routeSetup();
     });
   }
+
+  window.ECApp = {
+    h: h, callServer: callServer, SERVER_ERR: SERVER_ERR,
+    getMode: function () { return mode; },
+    place: function (node) { leaveFresh(); return place(node, null); },
+    addUser: addUser,
+    addBot: function (t, k) { return addBot(t, k, null); },
+    addReport: addReport, addBudgetCard: addBudgetCard,
+    sendText: function (t) { return enqueue(t, []); },
+    setInput: function (v) { el.input.value = v; autoGrow(); },
+    newThread: newThread, downloadReport: downloadReport
+  };
 
   /* ---------- App initialization ---------- */
   var startMode = (function () { try { return localStorage.getItem('ec_mode'); } catch (e) { return null; } })();

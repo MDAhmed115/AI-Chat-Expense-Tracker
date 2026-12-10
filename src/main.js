@@ -1,3 +1,3 @@
 import { ExpenseAPI } from './cloud.js';
 window.ExpenseAPI = ExpenseAPI;
-import('./app.js');
+import('./app.js').then(() => import('./flows.js'));
