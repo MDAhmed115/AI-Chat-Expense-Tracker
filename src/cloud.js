@@ -225,8 +225,10 @@ async function ensureHiddenTabs() {
   }
 }
 
+let listsAt = 0;
 async function loadLists(force = false) {
-  if (currentLists && !force) return currentLists;
+  if (currentLists && !force && Date.now() - listsAt < 15000) return currentLists;
+  listsAt = Date.now();
   const [a, c] = await Promise.all([valuesGet('Accounts!A6:D15'), valuesGet('Categories!A6:A25')]);
   const accounts = (a.values || []).filter(r => String(r[0] || '').trim()).map(r => ({ name: String(r[0]).trim(), type: String(r[1] || '').trim(), paysFor: String(r[2] || '').trim(), openingBalance: Number(r[3]) || 0 }));
   const categories = (c.values || []).map(r => String(r[0] || '').trim()).filter(Boolean);
@@ -589,12 +591,13 @@ async function getBudgets() {
   const result = await valuesGet('_Budgets!A2:C');
   return (result.values || []).map((r, i) => ({ category: String(r[0] || ''), amount: Number(r[1]) || 0, rowIndex: i + 2 })).filter(r => r.category && r.amount > 0);
 }
-async function budgetStatus(month, year) {
+async function budgetStatus(month, year, category) {
   const now = dateParts(isoToday()); month = Number(month || now.m); year = Number(year || now.y);
   const [budgets, tx] = await Promise.all([getBudgets(), getTransactions()]);
   const spent = new Map();
   tx.filter(t => t.type.toLowerCase() === 'expense' && t.date.startsWith(`${year}-${String(month).padStart(2, '0')}`)).forEach(t => spent.set(norm(t.category), (spent.get(norm(t.category)) || 0) + t.amount));
-  const rows = budgets.map(b => { const s = spent.get(norm(b.category)) || 0; const percent = Math.round(s / b.amount * 100); return { category: b.category, budget: b.amount, spent: s, remaining: b.amount - s, percent, status: percent >= 100 ? 'over' : percent >= 80 ? 'warning' : 'ok' }; });
+  let rows = budgets.map(b => { const s = spent.get(norm(b.category)) || 0; const percent = Math.round(s / b.amount * 100); return { category: b.category, budget: b.amount, spent: s, remaining: b.amount - s, percent, status: percent >= 100 ? 'over' : percent >= 80 ? 'warning' : 'ok' }; });
+  if (category) rows = rows.filter(r => norm(r.category) === norm(category));
   const totalBudget = rows.reduce((n, r) => n + r.budget, 0), totalSpent = rows.reduce((n, r) => n + r.spent, 0);
   return { month, year, monthLabel: `${monthName(month)} ${year}`, rows, alerts: rows.filter(r => r.status !== 'ok'), totalBudget, totalSpent };
 }
@@ -608,6 +611,48 @@ async function setBudget(category, amount) {
   if (i >= 0) await valuesUpdate(`_Budgets!A${i + 2}:C${i + 2}`, [[matched, amount, new Date().toISOString()]]);
   else await valuesAppend('_Budgets!A:C', [[matched, amount, new Date().toISOString()]]);
   return { ok: true, category: matched, amount };
+}
+
+async function listTransactions(f = {}) {
+  const tx = await getTransactions();
+  const rows = tx.filter(t => {
+    if (f.from && t.date < f.from) return false;
+    if (f.to && t.date > f.to) return false;
+    if (f.amount && Math.abs(t.amount - Number(f.amount)) > 0.009) return false;
+    if (f.category && norm(t.category) !== norm(f.category)) return false;
+    if (f.account && norm(t.account) !== norm(f.account) && norm(t.toAccount) !== norm(f.account)) return false;
+    if (f.type && t.type.toLowerCase() !== f.type.toLowerCase()) return false;
+    if (f.text && !norm(t.description + t.originalText).includes(norm(f.text))) return false;
+    return true;
+  }).sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : b.rowIndex - a.rowIndex);
+  return { ok: true, rows };
+}
+
+async function deleteRows(items) {
+  const wanted = (items || []).map(i => ({ row: Number(i.rowIndex), date: String(i.date || ''), amount: Number(i.amount) })).filter(i => i.row > 1);
+  if (!wanted.length) return { ok: false, message: 'Nothing selected.' };
+  const tx = await getTransactions();
+  const byRow = new Map(tx.map(t => [t.rowIndex, t]));
+  for (const w of wanted) {
+    const t = byRow.get(w.row);
+    if (!t || t.date !== w.date || Math.abs(t.amount - w.amount) > 0.009)
+      return { ok: false, message: 'Your Sheet changed since this list was loaded. Search again and retry.' };
+  }
+  const gid = await getTransactionsGid();
+  const requests = [...new Set(wanted.map(w => w.row))].sort((a, b) => b - a)
+    .map(r => ({ deleteDimension: { range: { sheetId: gid, dimension: 'ROWS', startIndex: r - 1, endIndex: r } } }));
+  await googleFetch(`${apiBase(readCreds().sheetId)}:batchUpdate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requests }) });
+  return { ok: true, deleted: requests.length };
+}
+
+async function clearBudget(category) {
+  const rows = (await valuesGet('_Budgets!A2:C')).values || [];
+  if (!category) { await valuesClear('_Budgets!A2:C'); return { ok: true, message: 'All budgets removed.' }; }
+  let n = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i][0] && norm(rows[i][0]) === norm(category)) { await valuesClear(`_Budgets!A${i + 2}:C${i + 2}`); n++; }
+  }
+  return n ? { ok: true, message: `${category} budget removed.` } : { ok: false, message: 'No budget found for that category.' };
 }
 
 async function historyRows() {
@@ -771,7 +816,11 @@ async function call(action, args = []) {
   if (action === 'api_resetSetup') { if (args[0] === 'all' || args[0] === 'sheet') saveCred(STORE.sheet, ''); if (args[0] === 'all' || args[0] === 'key') saveCred(STORE.key, ''); currentLists = null; transactionsGid = null; return { keySaved: !!readCreds().apiKey, sheetSaved: !!readCreds().sheetId, ready: false }; }
   if (!c.sheetId && !['api_historyList'].includes(action)) throw new Error('Connect Google and link a Sheet first.');
   switch (action) {
-    case 'api_getBudget': { const b = await budgetStatus(args[0], args[1]); return { ok: true, budget: b, reply: `${b.monthLabel}: ${fmtRs(b.totalSpent)} spent against ${fmtRs(b.totalBudget)} budget.`, card: { cardType: 'budget', title: 'Monthly budget', subtitle: b.monthLabel, totalLabel: 'Total budgeted', totalAmount: fmtRs(b.totalBudget), spentAmount: fmtRs(b.totalSpent), rows: b.rows.map(r => ({ label: r.category, value: `${fmtRs(r.spent)} / ${fmtRs(r.budget)}`, meta: `${r.percent}% used · ${fmtRs(r.remaining)} remaining`, progress: r.percent, status: r.status })), emptyText: 'No budgets configured.' } }; }
+    case 'api_getLists': { const l = await loadLists(true); return { ok: true, accounts: l.accounts.map(a => a.name), categories: l.categories }; }
+    case 'api_listTransactions': return listTransactions(args[0] || {});
+    case 'api_deleteRows': return deleteRows(args[0]);
+    case 'api_clearBudget': return clearBudget(args[0]);
+    case 'api_getBudget': { const b = await budgetStatus(args[0], args[1], args[2]); return { ok: true, budget: b, reply: `${b.monthLabel}: ${fmtRs(b.totalSpent)} spent against ${fmtRs(b.totalBudget)} budget.`, card: { cardType: 'budget', title: 'Monthly budget', subtitle: b.monthLabel, totalLabel: 'Total budgeted', totalAmount: fmtRs(b.totalBudget), spentAmount: fmtRs(b.totalSpent), rows: b.rows.map(r => ({ label: r.category, value: `${fmtRs(r.spent)} / ${fmtRs(r.budget)}`, meta: `${r.percent}% used · ${fmtRs(r.remaining)} remaining`, progress: r.percent, status: r.status })), emptyText: 'No budgets configured.' } }; }
     case 'api_setBudget': { const b = await setBudget(args[0], args[1]); return { ...b, message: `${b.category} budget saved at ${fmtRs(b.amount)}.` }; }
     case 'api_exportReport': return exportReport(Number(args[0]), Number(args[1]), String(args[2] || 'html'));
     case 'api_updateRow': return updateRow(Number(args[0]), args[1]);
